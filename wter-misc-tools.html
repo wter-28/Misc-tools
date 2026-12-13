@@ -911,10 +911,12 @@ td.mono, th.mono { font-family:var(--mono); font-size:11px; }
                     <div class="tabs">
                         <div class="tab active" data-ntab="http">HTTP</div>
                         <div class="tab" data-ntab="dns">DNS</div>
+                        <div class="tab" data-ntab="icmp">ICMP</div>
                         <div class="tab" data-ntab="flag">Flag / 凭据</div>
                     </div>
                     <div class="tabpane active" id="ntab-http"><div class="table-wrap" id="httpWrap" style="max-height:300px"><div class="table-empty">暂无</div></div></div>
                     <div class="tabpane" id="ntab-dns"><div class="table-wrap" id="dnsWrap" style="max-height:300px"><div class="table-empty">暂无</div></div></div>
+                    <div class="tabpane" id="ntab-icmp"><div id="icmpWrap"><div class="table-empty">暂无</div></div></div>
                     <div class="tabpane" id="ntab-flag"><div id="trafficFlagWrap"><div class="table-empty">暂无</div></div></div>
                 </div>
             </div>
@@ -1086,19 +1088,19 @@ td.mono, th.mono { font-family:var(--mono); font-size:11px; }
  * ===================================================================== */
 const $ = (sel, root) => (root || document).querySelector(sel);
 const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
-const TOOL_BASE = (() =>
+const APP_DIR = (() =>
 {
     try
     {
         let p = decodeURIComponent(location.pathname);
         if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
         p = p.replace(/\//g, '\\');
-        const dir = p.slice(0, p.lastIndexOf('\\'));
-        if (/\\tools$/i.test(dir)) return dir;
+        return p.slice(0, p.lastIndexOf('\\'));
     }
-    catch (e) { }
-    return "D:\\MyDesktop\\wter's tool\\tools";
+    catch (e) { return ''; }
 })();
+const TOOL_BASE = /\\tools$/i.test(APP_DIR) ? APP_DIR : "D:\\MyDesktop\\wter's tool\\tools";
+const BUNDLE_DIR = APP_DIR || TOOL_BASE;
 const APP_VERSION = '1.0.0';
 
 const $id = (id) => document.getElementById(id);
@@ -3746,9 +3748,10 @@ const MiscImage = {
     data: null,
     fileName: '',
     fileId: '',
-    async prepare(force)
+    async prepare(fileOrForce, forceFlag)
     {
-        const f = activeFile();
+        const force = fileOrForce === true || forceFlag === true;
+        const f = (fileOrForce && fileOrForce.bytes) ? fileOrForce : activeFile();
         if (!f) return null;
         const isImage = /png|jpg|jpeg|gif|bmp|webp/.test(f.type.ext) || startsWithBytes(f.bytes, unhex('89504E47'));
         if (!isImage)
@@ -4322,6 +4325,9 @@ const Traffic = {
         this.streams = [];
         this.http = [];
         this.dns = [];
+        this.icmp = [];
+        this.icmpMessage = '';
+        this.icmpMd5 = [];
         this.linktype = -1;
         this.truncated = false;
         this.stats = {};
@@ -4555,10 +4561,107 @@ const Traffic = {
             const txt = bytesToLatin1(p.payload.subarray(0, 8192));
             for (const fl of extractFlags(txt)) if (!flags.has(fl)) flags.set(fl, { value: fl, stream: p.src + ' → ' + p.dst });
         }
+        this.icmp = [];
+        this.icmpMessage = '';
+        this.icmpMd5 = [];
+        const seenIcmp = new Set();
+        let icmpHex = '';
+        let icmpText = '';
+        for (const p of this.packets)
+        {
+            if (p.proto !== 'ICMP' || !p.payload || p.payload.length < 10) continue;
+            const t = p.payload[0];
+            if (t !== 8 && t !== 0) continue;
+            const data = p.payload.subarray(8);
+            for (const fl of extractFlags(bytesToLatin1(data))) if (!flags.has(fl)) flags.set(fl, { value: fl, stream: 'ICMP' });
+            const dec = decodeIcmpPayload(data);
+            const key = dec ? (dec.hex || dec.text || dec.b64) : hex(data).slice(0, 96);
+            if (!key || seenIcmp.has(key)) continue;
+            seenIcmp.add(key);
+            this.icmp.push({ no: p.no, src: p.src, dst: p.dst, len: data.length, dec });
+            if (dec)
+            {
+                if (dec.hex) icmpHex += dec.hex;
+                else if (dec.text) icmpText += dec.text;
+            }
+        }
+        if (icmpHex)
+        {
+            try { this.icmpMessage = bytesToBestText(unhex(icmpHex)); }
+            catch (e) { this.icmpMessage = icmpHex; }
+        }
+        else
+        {
+            this.icmpMessage = icmpText;
+        }
+        if (this.icmpMessage)
+        {
+            const msg = this.icmpMessage;
+            const inner = msg.startsWith('{') && msg.endsWith('}') ? msg.slice(1, -1) : msg;
+            this.icmpMd5 = [
+                { label: '原文', text: msg },
+                { label: '去花括号', text: inner },
+                { label: 'flag{}', text: 'flag{' + inner + '}' }
+            ].map(x => Object.assign(x, { md5: md5(utf8(x.text)) }));
+        }
         this.flags = Array.from(flags.values());
         this.creds = Array.from(creds.entries());
     }
 };
+
+function smallestRepeatedPeriod(s)
+{
+    for (let p = 1; p <= s.length / 2; p++)
+    {
+        if (s.length % p) continue;
+        if (s.slice(0, p).repeat(s.length / p) === s) return p;
+    }
+    return s.length;
+}
+
+function decodeIcmpPayload(data)
+{
+    const candidates = [data];
+    if (data.length > 8) candidates.push(data.subarray(8));
+    for (const buf of candidates)
+    {
+        const runs = bytesToLatin1(buf).match(/[A-Za-z0-9+/=]{12,}/g);
+        if (!runs) continue;
+        runs.sort((a, b) => b.length - a.length);
+        for (const run of runs)
+        {
+            const periods = [smallestRepeatedPeriod(run), run.length];
+            for (const per of periods)
+            {
+                const b64 = run.slice(0, per);
+                let decoded;
+                try { decoded = bytesToBestText(b64decode(b64)).trim(); }
+                catch (e) { continue; }
+                if (!decoded) continue;
+                const isHex = /^[0-9a-fA-F\s]+$/.test(decoded) && decoded.replace(/\s+/g, '').length >= 8;
+                if (!isHex && printableRatio(utf8(decoded)) < 0.8) continue;
+                const out = { b64, decoded };
+                if (isHex)
+                {
+                    const hx = decoded.replace(/\s+/g, '');
+                    if (hx.length % 2) continue;
+                    try
+                    {
+                        out.hex = hx;
+                        out.text = bytesToBestText(unhex(hx));
+                    }
+                    catch (e) { }
+                }
+                else
+                {
+                    out.text = decoded;
+                }
+                return out;
+            }
+        }
+    }
+    return null;
+}
 
 function decodePacket(raw, linktype, no, ts)
 {
@@ -4893,6 +4996,34 @@ Traffic.renderDns = function ()
     fl.forEach(v => addFinding({ level: 'hit', cat: 'traffic', title: 'DNS 域名中发现 flag', detail: '`' + v + '`', value: v }));
 };
 
+Traffic.renderIcmp = function ()
+{
+    const wrap = $id('icmpWrap');
+    if (!wrap) return;
+    if (!this.parsed) { wrap.innerHTML = '<div class="table-empty">尚未解析</div>'; return; }
+    let html = '';
+    if (this.icmpMessage)
+    {
+        html += '<div class="flag-box mb8">' + escapeHtml(this.icmpMessage) + '</div>' +
+            '<div class="card-note mb8">MD5 候选：<br>' +
+            this.icmpMd5.map(x => '<code class="mono">' + escapeHtml(x.label) + '：' + x.md5 + '</code>').join('<br>') + '</div>';
+    }
+    if (!this.icmp || !this.icmp.length)
+    {
+        wrap.innerHTML = html + '<div class="table-empty">没有 ICMP Echo 载荷</div>';
+        return;
+    }
+    html += '<div class="table-wrap" style="max-height:220px"><table><thead><tr><th>#</th><th>源 → 目的</th><th>长度</th><th>解码</th></tr></thead><tbody>' +
+        this.icmp.map(p =>
+        {
+            const d = p.dec;
+            const preview = d ? (d.decoded || d.b64) : '（未识别编码）';
+            return '<tr><td class="mono">' + p.no + '</td><td class="mono" style="font-size:10px">' + escapeHtml(p.src + ' → ' + p.dst) + '</td>' +
+                '<td class="mono">' + p.len + '</td><td class="mono" style="word-break:break-all">' + escapeHtml(preview.slice(0, 160)) + '</td></tr>';
+        }).join('') + '</tbody></table></div>';
+    wrap.innerHTML = html;
+};
+
 Traffic.renderFlags = function ()
 {
     const wrap = $id('trafficFlagWrap');
@@ -4946,9 +5077,15 @@ function initTraffic()
                 Traffic.renderStreams();
                 Traffic.renderHttp();
                 Traffic.renderDns();
+                Traffic.renderIcmp();
                 Traffic.renderFlags();
-                addFinding({ fileId: f.id, level: 'info', cat: 'traffic', title: '流量解析完成', detail: '数据包 ' + r.count + '，TCP 流 ' + Traffic.streams.length + '，HTTP ' + Traffic.http.length + '，DNS ' + Traffic.dns.length + '，flag ' + (Traffic.flags || []).length });
+                addFinding({ fileId: f.id, level: 'info', cat: 'traffic', title: '流量解析完成', detail: '数据包 ' + r.count + '，TCP 流 ' + Traffic.streams.length + '，HTTP ' + Traffic.http.length + '，DNS ' + Traffic.dns.length + '，ICMP ' + Traffic.icmp.length + '，flag ' + (Traffic.flags || []).length });
                 (Traffic.flags || []).forEach(x => addFinding({ fileId: f.id, level: 'hit', cat: 'traffic', title: '流量中发现 flag', detail: '`' + x.value + '`', value: x.value }));
+                if (Traffic.icmpMessage)
+                {
+                    addFinding({ fileId: f.id, level: 'hit', cat: 'traffic', title: 'ICMP 载荷还原出文本', detail: '`' + Traffic.icmpMessage + '`', value: Traffic.icmpMessage });
+                    addFinding({ fileId: f.id, level: 'info', cat: 'traffic', title: 'ICMP 文本 MD5 候选', detail: Traffic.icmpMd5.map(x => x.label + '：`' + x.md5 + '`').join('；') });
+                }
                 toast('解析完成：' + r.count + ' 个包', 'ok');
             }
             catch (e)
@@ -5334,6 +5471,7 @@ const TOOLS = [
     { name: 'CyberChef', cat: '编码', type: 'html', path: TOOL_BASE + '\\CyberChef_v10.5.2\\CyberChef_v10.5.2.html', desc: 'Graph 式编码转换，配合本工作台做二次处理' },
     { name: '随波逐流 CTF 编码工具', cat: '编码', type: 'exe', path: TOOL_BASE + '\\[随波逐流]CTF编码工具 V7.3 20260506.exe', desc: '国产 CTF 编码/解码合集' },
     { name: 'StegSolve', cat: '图片隐写', type: 'jar', path: TOOL_BASE + '\\stegsolve\\StegSolve-1.4.jar', desc: '位平面 / 通道分析，本页已内置同类能力' },
+    { name: 'StegSeek', cat: '图片隐写', type: 'exe', path: BUNDLE_DIR + '\\stegseek\\stegseek.exe', desc: '内置引擎 · steghide 字典爆破 / 种子检测（JPEG / BMP / WAV）', args: '{file} "' + BUNDLE_DIR + '\\stegseek\\10k-most-common.txt" -f' },
     { name: '音频隐写分析工具', cat: '音频', type: 'html', path: TOOL_BASE + '\\音频隐写分析工具.html', desc: '自研音频频谱 / 摩斯 / OOK 分析' },
     { name: 'CTF 流量分析器', cat: '流量', type: 'exe', path: TOOL_BASE + '\\CtfTrafficAnalyzer\\CtfTrafficAnalyzer.exe', desc: '自研 pcap 自动取证，支持自动/半自动模式', args: '{file}' },
     { name: 'Volatility', cat: '内存取证', type: 'exe', path: TOOL_BASE + '\\volatility\\volatility.exe', desc: '内存镜像分析（进程/文件/注册表）', args: '-f {file} imageinfo' },
@@ -5625,7 +5763,7 @@ const MiscAuto = {
                 // 快速 LSB（仅 bit0 RGB）
                 try
                 {
-                    const img = await MiscImage.prepare();
+                    const img = await MiscImage.prepare(f);
                     if (img)
                     {
                         const txt = MiscImage.lsbExtract('rgb', 0, 'lsb', 0);
@@ -5638,6 +5776,11 @@ const MiscAuto = {
                     }
                 }
                 catch (e) { console.warn(e); }
+                if (f.type.ext === 'jpg' || f.type.ext === 'jpeg')
+                {
+                    add('info', 'jpeg', 'JPEG 隐写提示', 'JPEG 压缩会破坏像素域 LSB；位平面无结果时，优先尝试 steghide / outguess / stegseek 字典爆破。');
+                    push('工具箱 → StegSeek，生成 steghide 字典爆破命令', 'tools');
+                }
                 push('打开图片隐写：位平面 + 通道合成 + LSB 自动扫描', 'image');
                 push('检查 EXIF / 尾部附加数据', 'file');
             }
@@ -5705,9 +5848,15 @@ const MiscAuto = {
                     const r = Traffic.parse(b);
                     if (r.ok)
                     {
-                        add('info', 'traffic', '流量解析完成', '数据包 ' + r.count + ' · TCP 流 ' + Traffic.streams.length + ' · HTTP ' + Traffic.http.length + ' · DNS ' + Traffic.dns.length);
+                        add('info', 'traffic', '流量解析完成', '数据包 ' + r.count + ' · TCP 流 ' + Traffic.streams.length + ' · HTTP ' + Traffic.http.length + ' · DNS ' + Traffic.dns.length + ' · ICMP ' + Traffic.icmp.length);
                         (Traffic.flags || []).forEach(x => add('hit', 'traffic', '流量明文 flag', '`' + x.value + '`', { value: x.value }));
                         (Traffic.creds || []).slice(0, 3).forEach(([k, v]) => add('warn', 'traffic', '流量明文凭据', '`' + k.slice(0, 100) + '`' + (v && v !== k ? ' → `' + v + '`' : '')));
+                        if (Traffic.icmpMessage)
+                        {
+                            add('hit', 'traffic', 'ICMP 载荷还原出文本', '`' + Traffic.icmpMessage + '`', { value: Traffic.icmpMessage });
+                            add('info', 'traffic', 'ICMP 文本 MD5 候选', Traffic.icmpMd5.map(x => x.label + '：`' + x.md5 + '`').join('；'));
+                            push('打开流量分析 → ICMP 查看 Base64/Hex 解码过程', 'traffic');
+                        }
                         if (Traffic.http.length) push('查看 HTTP 对象与 URL', 'traffic');
                         push('打开流量分析：查看 TCP 流重组与协议统计', 'traffic');
                     }
@@ -7813,6 +7962,7 @@ function initShell()
             Traffic.renderStreams();
             Traffic.renderHttp();
             Traffic.renderDns();
+            Traffic.renderIcmp();
             Traffic.renderFlags();
         }
         if (p === 'report') renderReport();
