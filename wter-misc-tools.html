@@ -1088,19 +1088,29 @@ td.mono, th.mono { font-family:var(--mono); font-size:11px; }
  * ===================================================================== */
 const $ = (sel, root) => (root || document).querySelector(sel);
 const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+const IS_WIN = /^Win/i.test(navigator.platform);
 const APP_DIR = (() =>
 {
     try
     {
         let p = decodeURIComponent(location.pathname);
-        if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
-        p = p.replace(/\//g, '\\');
-        return p.slice(0, p.lastIndexOf('\\'));
+        if (IS_WIN)
+        {
+            if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
+            p = p.replace(/\//g, '\\');
+            return p.slice(0, p.lastIndexOf('\\'));
+        }
+        return p.slice(0, p.lastIndexOf('/'));
     }
     catch (e) { return ''; }
 })();
-const TOOL_BASE = /\\tools$/i.test(APP_DIR) ? APP_DIR : "D:\\MyDesktop\\wter's tool\\tools";
+const TOOL_BASE = IS_WIN
+    ? (/\\tools$/i.test(APP_DIR) ? APP_DIR : "D:\\MyDesktop\\wter's tool\\tools")
+    : (APP_DIR || '/opt/wter-misc-tools');
 const BUNDLE_DIR = APP_DIR || TOOL_BASE;
+const SG_DIR = BUNDLE_DIR + (IS_WIN ? '\\stegseek' : '/stegseek');
+const SG_EXE = SG_DIR + (IS_WIN ? '\\stegseek.exe' : '/stegseek');
+const SG_DICT = SG_DIR + (IS_WIN ? '\\10k-most-common.txt' : '/10k-most-common.txt');
 const APP_VERSION = '1.0.0';
 
 const $id = (id) => document.getElementById(id);
@@ -5471,7 +5481,7 @@ const TOOLS = [
     { name: 'CyberChef', cat: '编码', type: 'html', path: TOOL_BASE + '\\CyberChef_v10.5.2\\CyberChef_v10.5.2.html', desc: 'Graph 式编码转换，配合本工作台做二次处理' },
     { name: '随波逐流 CTF 编码工具', cat: '编码', type: 'exe', path: TOOL_BASE + '\\[随波逐流]CTF编码工具 V7.3 20260506.exe', desc: '国产 CTF 编码/解码合集' },
     { name: 'StegSolve', cat: '图片隐写', type: 'jar', path: TOOL_BASE + '\\stegsolve\\StegSolve-1.4.jar', desc: '位平面 / 通道分析，本页已内置同类能力' },
-    { name: 'StegSeek', cat: '图片隐写', type: 'exe', path: BUNDLE_DIR + '\\stegseek\\stegseek.exe', desc: '内置引擎 · steghide 字典爆破 / 种子检测（JPEG / BMP / WAV）', args: '{file} "' + BUNDLE_DIR + '\\stegseek\\10k-most-common.txt" -f' },
+    { name: 'StegSeek', cat: '图片隐写', type: 'exe', path: SG_EXE, desc: '内置引擎 · steghide 字典爆破 / 种子检测（Windows / Linux）', args: '{file} "' + SG_DICT + '" -f' },
     { name: '音频隐写分析工具', cat: '音频', type: 'html', path: TOOL_BASE + '\\音频隐写分析工具.html', desc: '自研音频频谱 / 摩斯 / OOK 分析' },
     { name: 'CTF 流量分析器', cat: '流量', type: 'exe', path: TOOL_BASE + '\\CtfTrafficAnalyzer\\CtfTrafficAnalyzer.exe', desc: '自研 pcap 自动取证，支持自动/半自动模式', args: '{file}' },
     { name: 'Volatility', cat: '内存取证', type: 'exe', path: TOOL_BASE + '\\volatility\\volatility.exe', desc: '内存镜像分析（进程/文件/注册表）', args: '-f {file} imageinfo' },
@@ -5538,6 +5548,7 @@ function renderTools()
     grid.dataset.rendered = '1';
     const sel = $id('toolSelect');
     $id('toolBaseLabel').textContent = TOOL_BASE;
+    if (!IS_WIN) $id('toolShell').value = 'bash';
     sel.innerHTML = TOOLS.map((t, i) => '<option value="' + i + '">' + escapeHtml(t.name) + ' · ' + t.cat + '</option>').join('');
     const search = $id('toolSearch');
     const draw = () =>
